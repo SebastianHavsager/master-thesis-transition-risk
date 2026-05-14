@@ -1,0 +1,152 @@
+---
+title: "0601 - Transition Risk Matrice"
+output: html_document
+---
+
+
+```{r}
+library(knitr)
+library(tools)
+library(here)
+library(readr)
+library(dplyr)
+library(stringr)
+library(purrr)
+library(janitor)
+library(data.table)
+library(patchwork)
+library(ggplot2)
+```
+
+
+```{r}
+path <- here("R_files", "0201")
+
+load_rds <- function(path, pattern) {
+  f <- list.files(path = path, pattern = pattern, full.names = TRUE)
+  if (length(f) == 0) stop("Ingen filer matcher pattern: ", pattern)
+  if (length(f) > 1) message("Flere filer matcher pattern. Bruger første:\n", paste(f, collapse = "\n"))
+  readRDS(f[1])
+}
+
+price_path <- "^0201 - target_carbon_price_data*\\.rds$"
+
+data <- load_rds(path, price_path)
+
+```
+
+```{r}
+DT <- data
+DT[, date := as.IDate(date)]
+DT[, year := year(date)]
+
+annual <- DT[, .(
+  scope_1            = last(na.omit(scope_1)),
+  scope_2            = last(na.omit(scope_2)),
+  region_name        = last(na.omit(region_name)),
+  sector_2           = last(na.omit(sector_2)),
+  sector_3           = last(na.omit(sector_3)),
+  emission_growth = first(na.omit(emission_growth))
+), by = .(sec_id, year)]
+
+annual <- annual[!((is.na(scope_1) | scope_1 == 0) & 
+                   (is.na(scope_2) | scope_2 == 0))]
+
+annual[scope_1 == 0, scope_1 := NA_real_]
+annual[scope_2 == 0, scope_2 := NA_real_]
+
+cat("Unique firms:   ", uniqueN(annual$sec_id), "\n")
+cat("Years covered:  ", min(annual$year), "-", max(annual$year), "\n")
+cat("Total rows:     ", nrow(annual), "\n")
+cat("Missing scope_1:", sum(is.na(annual$scope_1)), "\n")
+cat("Missing scope_2:", sum(is.na(annual$scope_2)), "\n")
+
+# Log-transform scopes
+annual[, `:=`(
+  ln_s1 = log1p(scope_1),
+  ln_s2 = log1p(scope_2)
+)]
+
+# Clustering funktion 
+run_kmeans <- function(data, k, seed = 42) {
+  
+  set.seed(seed)
+  cluster_col <- paste0("emission_cluster_k", k)
+  label_col   <- paste0("emission_cluster_lab_k", k)
+  
+  lab_names <- switch(as.character(k),
+    "2" = c("Low", "High"),
+    "3" = c("Low", "Medium", "High"),
+    paste0("G", seq_len(k))
+  )
+  
+  data[, (cluster_col) := NA_integer_]
+  
+  for (yr in unique(data$year)) {
+    
+    idx          <- data[, which(year == yr)]
+    subset_data  <- data[idx, .(ln_s1, ln_s2)]
+    complete_idx <- which(complete.cases(subset_data))
+    
+    if (length(complete_idx) < k) next
+    
+    km <- kmeans(
+      subset_data[complete_idx],
+      centers  = k,
+      nstart   = 25,
+      iter.max = 100
+    )
+    
+    data[idx[complete_idx], (cluster_col) := km$cluster]
+  }
+  
+  data[, (label_col) := {
+    cluster_vals  <- get(cluster_col)
+    cluster_means <- tapply(ln_s1, cluster_vals, mean, na.rm = TRUE)
+    cluster_rank  <- rank(cluster_means)
+    lab_names[cluster_rank][match(cluster_vals, as.integer(names(cluster_rank)))]
+  }, by = .(year)]
+  
+  data[, (label_col) := factor(get(label_col), levels = lab_names)]
+  
+  return(data)
+}
+
+# K=3 and K=2
+annual <- run_kmeans(annual, k = 3)
+annual <- run_kmeans(annual, k = 2)
+
+
+# 2x2 Transition Risk Matrix 
+if ("emission_growth" %in% names(annual)) {
+  
+  annual[, transition_risk := fcase(
+    emission_cluster_lab_k2 == "High" & emission_growth>  0, "Stranded",
+    emission_cluster_lab_k2 == "High" & emission_growth<= 0, "Transitioning",
+    emission_cluster_lab_k2 == "Low"  & emission_growth>  0, "Backsliding",
+    emission_cluster_lab_k2 == "Low"  & emission_growth<= 0, "Green Leader",
+    default = NA_character_
+  )]
+  
+  annual[, transition_risk := factor(
+    transition_risk,
+    levels = c("Stranded", "Transitioning", "Backsliding", "Green Leader")
+  )]
+  
+  cat("\nTransition risk group distribution:\n")
+  print(annual[!is.na(transition_risk), .N, 
+               by = .(year, transition_risk)][
+    order(year, transition_risk)])
+
+} else {
+  cat("\nNote: emission_growthnot found in annual.",
+      "Ensure log-growth is computed in 0103 script.\n")
+}
+```
+
+
+```{r}
+path_out <- rstudioapi::getSourceEditorContext()$path
+out  <- file.path(dirname(path_out), paste0(tools::file_path_sans_ext(basename(path_out)), ".rds"))
+saveRDS(annual, out)
+```

@@ -1,0 +1,575 @@
+---
+title: "0601 - Volatilitet"
+output: html_document
+---
+
+
+```{r}
+library(knitr)
+library(tools)
+library(here)
+library(readr)
+library(dplyr)
+library(purrr)
+library(janitor)
+library(data.table)
+library(fixest)
+library(tidyr)
+library(stringr)
+library(lubridate)
+library(car)
+
+```
+
+```{r}
+path <- here("R_files", "0201")
+
+load_rds <- function(path, pattern) {
+  f <- list.files(path = path, pattern = pattern, full.names = TRUE)
+  if (length(f) == 0) stop("Ingen filer matcher pattern: ", pattern)
+  if (length(f) > 1) message("Flere filer matcher pattern. Bruger første:\n", paste(f, collapse = "\n"))
+  readRDS(f[1])
+}
+
+# Patterns (case sensitive)
+pattern_data <- "^0201 - cluster_target_carbon*\\.rds$"
+
+raw_data <- load_rds(path, pattern_data)
+
+cols_to_keep <- c(
+  "date", "sec_id",
+  "Marked Cap USD",
+  "BookRatio",
+  "Momentum 1Y",
+  "Gross margins",
+  "beta",
+  "ROA",
+  "ROE",
+  "volume",
+  "scope_1", "scope_2", "scope_3_reported", "scope_3_estimated",
+  "sector_2", 
+  "region_name",
+  "tot_ret_lcl",
+  "tot_ret_usd",
+  "year",
+  "target_it",
+  "science_based_it",
+  "nz_evidence_it",
+  "offset_it",
+  "emission_growth",
+  "emission_cluster_lab_k2",
+  "emission_percentile",
+  "emission_cluster_lab_k3",
+  "transition_risk"
+)
+ 
+data <- raw_data[, ..cols_to_keep]
+
+```
+
+```{r}
+library(data.table)
+
+DT <- as.data.table(data)
+DT[, date := as.IDate(date)]
+setorder(DT, sec_id, date)
+
+required_cols <- c(
+  "date", "sec_id",
+  "tot_ret_usd", "tot_ret_lcl",
+  "scope_1", "scope_2",
+  "scope_3_reported", "scope_3_estimated",
+  "Marked Cap USD", "BookRatio", "Momentum 1Y", "beta"
+)
+
+missing_cols <- setdiff(required_cols, names(DT))
+if (length(missing_cols) > 0) {
+  stop("Mangler kolonner: ", paste(missing_cols, collapse = ", "))
+}
+
+# Ugentligt frekvens
+FREQ          <- "weekly"
+
+# Monthly: 15 dage (ud af ~22) er standard
+# Weekly:  3 dage (ud af ~5) er minimum for meningsfuldt estimat
+MIN_DAYS      <- if (FREQ == "monthly") 15L else 3L
+
+# Annualiseringsfaktor
+# Monthly: 12 perioder per år * sqrt(22 dage) ≈ sqrt(252)
+# Weekly:  52 perioder per år * sqrt(5 dage)  ≈ sqrt(252)
+# Begge annualiserer til samme skala via sqrt(252)
+ANNUAL_FACTOR <- sqrt(252)
+
+# Log af afkast
+DT[, tr_usd_clean := fifelse(
+  is.finite(tot_ret_usd) & tot_ret_usd > 0, tot_ret_usd, NA_real_
+)]
+DT[, ret_log_usd := log(tr_usd_clean) - log(shift(tr_usd_clean, 1L)),
+   by = sec_id]
+DT[, tr_usd_clean := NULL]
+
+DT[, tr_lcl_clean := fifelse(
+  is.finite(tot_ret_lcl) & tot_ret_lcl > 0, tot_ret_lcl, NA_real_
+)]
+DT[, ret_log_lcl := log(tr_lcl_clean) - log(shift(tr_lcl_clean, 1L)),
+   by = sec_id]
+DT[, tr_lcl_clean := NULL]
+
+# Periode-identifikation
+DT[, year := year(date)]
+
+if (FREQ == "monthly") {
+
+  DT[, period := as.IDate(format(date, "%Y-%m-01"))]
+  cat("Frekvens: Månedlig\n")
+  cat("Minimumshandelsdage per periode:", MIN_DAYS, "\n")
+
+} else if (FREQ == "weekly") {
+
+  DT[, period := {
+    date - (as.integer(format(date, "%w")) + 6L) %% 7L
+  }]
+
+  cat("Frekvens: Ugentlig\n")
+  cat("Minimumshandelsdage per periode:", MIN_DAYS, "\n")
+
+} else {
+  stop("FREQ skal være 'monthly' eller 'weekly'")
+}
+
+# Kollaps til realiseret volatilitet per periode ----------------
+
+M <- DT[, {
+
+  r_usd  <- ret_log_usd[is.finite(ret_log_usd)]
+  r_lcl  <- ret_log_lcl[is.finite(ret_log_lcl)]
+  n_days <- length(r_usd)
+
+  if (n_days >= MIN_DAYS) {
+
+    # Total realiseret volatilitet 
+    rv_usd <- sqrt(sum(r_usd^2) / n_days) * ANNUAL_FACTOR
+    rv_lcl <- sqrt(sum(r_lcl^2) / n_days) * ANNUAL_FACTOR
+
+    # Negative afkast
+    neg_usd <- r_usd[r_usd < 0]
+    neg_lcl <- r_lcl[r_lcl < 0]
+
+    # Nedadrettet semi-volatilitet
+    down_rv_usd <- if (length(neg_usd) >= 1) {
+      sqrt(sum(neg_usd^2) / n_days) * ANNUAL_FACTOR
+    } else {
+      0
+    }
+
+    down_rv_lcl <- if (length(neg_lcl) >= 1) {
+      sqrt(sum(neg_lcl^2) / n_days) * ANNUAL_FACTOR
+    } else {
+      0
+    }
+
+    # Positive afkast 
+    pos_usd <- r_usd[r_usd > 0]
+    pos_lcl <- r_lcl[r_lcl > 0]
+
+    # Opadrettet semi-volatilitet
+    up_rv_usd <- if (length(pos_usd) >= 1) {
+      sqrt(sum(pos_usd^2) / n_days) * ANNUAL_FACTOR
+    } else {
+      0
+    }
+
+    up_rv_lcl <- if (length(pos_lcl) >= 1) {
+      sqrt(sum(pos_lcl^2) / n_days) * ANNUAL_FACTOR
+    } else {
+      0
+    }
+
+  } else {
+
+    # Perioder med færre end MIN_DAYS handelsdage sættes til NA
+    rv_usd      <- NA_real_
+    rv_lcl      <- NA_real_
+    down_rv_usd <- NA_real_
+    down_rv_lcl <- NA_real_
+    up_rv_usd   <- NA_real_
+    up_rv_lcl   <- NA_real_
+
+  }
+
+  .(
+    rv_usd               = rv_usd,
+    rv_lcl               = rv_lcl,
+    down_rv_usd          = down_rv_usd,
+    down_rv_lcl          = down_rv_lcl,
+    up_rv_usd            = up_rv_usd,
+    up_rv_lcl            = up_rv_lcl,
+    n_days               = n_days,
+    freq                 = FREQ,
+    year                 = last(year),
+      `Marked Cap USD`     = last(`Marked Cap USD`),
+    BookRatio            = last(BookRatio),
+    `Momentum 1Y`        = last(`Momentum 1Y`),
+    beta                 = last(beta),
+    ROA                  = last(ROA),
+    ROE                  = last(ROE),
+    `Gross margins`      = last(`Gross margins`),
+    scope_1              = last(scope_1),
+    scope_2              = last(scope_2),
+    scope_3_reported     = last(scope_3_reported),
+    scope_3_estimated    = last(scope_3_estimated),
+    region_name          = last(region_name),
+    sector_2             = last(sector_2),
+    target_it            = last(target_it),
+    science_based_it     = last(science_based_it),
+    nz_evidence_it       = last(nz_evidence_it),
+    emission_growth      = last(emission_growth),
+    offset_it            = last(offset_it),
+    emission_cluster_lab_k2 = last(emission_cluster_lab_k2),
+    emission_cluster_lab_k3 = last(emission_cluster_lab_k3),
+    emission_percentile     = last(emission_percentile),
+    transition_risk         = last(transition_risk),
+    volume               = mean(volume)
+  )
+
+}, by = .(sec_id, period)]
+
+setorder(M, sec_id, period)
+
+# Scope 3
+M[, scope_3 := fifelse(
+  !is.na(scope_3_reported), scope_3_reported, scope_3_estimated
+)]
+
+M[, `:=`(
+  ln_s1 = log1p(scope_1),
+  ln_s2 = log1p(scope_2),
+  ln_s3 = log1p(scope_3)
+)]
+
+M[, total_emissions := rowSums(.SD, na.rm = TRUE),
+  .SDcols = c("scope_1", "scope_2", "scope_3")]
+
+M[is.na(scope_1) & is.na(scope_2) & is.na(scope_3),
+  total_emissions := NA_real_]
+
+M[, ln_total_emissions := log1p(total_emissions)]
+
+
+start_date <- as.IDate("2008-01-01")
+M_use <- M[period >= start_date]
+
+```
+
+
+```{r}
+# ---------- Variable til Factor  ------------------------------------------------
+
+M_use[, `:=`(
+  target_it        = as.integer(target_it),
+  science_based_it = as.integer(science_based_it),
+  nz_evidence_it   = as.integer(nz_evidence_it),
+  offset_it        = as.integer(offset_it)
+)]
+
+M_use[, region_name := factor(region_name,
+                               levels = c("North America", "Europe"))]
+
+M_use[, sector_2 := as.factor(sector_2)]
+
+```
+
+```{r}
+M_use[, transition_risk := factor(
+  transition_risk,
+  levels = c("Green Leader", "Stranded", "Transitioning", "Backsliding")
+)]
+```
+
+```{r}
+M_use[, transition_risk := relevel(factor(transition_risk), ref = "Green Leader")]
+```
+
+#Blok 1
+```{r}
+setnames(M_use,
+         old = c("Marked Cap USD", "BookRatio", "Momentum 1Y", "Gross margins"),
+         new = c("mktcap", "book_ratio", "momentum_1y", "gross_margins"))
+
+M_use[, ln_mktcap := log1p(mktcap)]
+M_use[, ln_volume := log1p(volume)]
+
+controls <- "beta + ln_mktcap + book_ratio + momentum_1y + ROA + gross_margins + ln_volume"
+
+# Fixed effects 
+fe <- "| sec_id + period"
+
+# =============================================================================
+# MODEL 1
+# =============================================================================
+m1_cluster <- feols(
+  as.formula(paste("down_rv_usd ~ transition_risk +", controls, fe)),
+  data    = M_use[!is.na(transition_risk) & !is.na(down_rv_usd)],
+  cluster = ~sec_id
+)
+
+# =============================================================================
+# parvise sammenligninger
+# =============================================================================
+
+linearHypothesis(m1_cluster, 
+  "transition_riskTransitioning = transition_riskStranded")
+
+linearHypothesis(m1_cluster, 
+  "transition_riskTransitioning = transition_riskBacksliding")
+
+linearHypothesis(m1_cluster, 
+  "transition_riskStranded = transition_riskBacksliding")
+
+# =============================================================================
+# Robusthedstjek
+# =============================================================================
+
+m1_cluster_1.1 <- feols(
+  as.formula(paste("rv_usd ~ transition_risk +", controls, fe)),
+  data    = M_use[!is.na(transition_risk) & !is.na(down_rv_usd)],
+  cluster = ~sec_id
+)
+
+```
+
+
+#Blok 2
+```{r}
+# =============================================================================
+# MODEL 2
+# ============================================================================= 
+M_use[, event_period_Paris := factor(
+  fcase(
+    year < 2016, "Pre-Paris",
+    year >= 2016, "Post-Paris"
+  ),
+  levels = c("Pre-Paris", "Post-Paris")
+)]
+M_use[, event_period_Paris := relevel(event_period_Paris, ref = "Post-Paris")]
+
+
+m2_cluster_event_paris <- feols(
+  as.formula(paste("down_rv_usd ~ transition_risk*event_period_Paris +", controls, fe)),
+  data    = M_use[!is.na(transition_risk) & !is.na(down_rv_usd)],
+  cluster = ~sec_id
+)
+
+# =============================================================================
+# parvise sammenligninger
+# =============================================================================
+linearHypothesis(m2_cluster_event_paris, 
+  "transition_riskTransitioning = transition_riskStranded")
+
+linearHypothesis(m2_cluster_event_paris, 
+  "transition_riskTransitioning = transition_riskBacksliding")
+
+linearHypothesis(m2_cluster_event_paris, 
+  "transition_riskStranded = transition_riskBacksliding")
+
+# =============================================================================
+# Robusthedstjek
+# =============================================================================
+
+# COVID
+M_use[, event_period_covid := factor(
+  fcase(
+    year < 2016,                "Pre-Paris",
+    year >= 2016 & year < 2020, "Post-Paris",
+    year >= 2020 & year < 2022, "COVID",
+    default = "Post-Paris"
+  ),
+  levels = c("Pre-Paris", "Post-Paris", "COVID")
+)]
+ 
+M_use[, event_period_covid := relevel(event_period_covid, ref = "Post-Paris")]
+
+m2_cluster_event_covid <- feols(
+  as.formula(paste("down_rv_usd ~ transition_risk*event_period_covid +", controls, fe)),
+  data    = M_use[!is.na(transition_risk) & !is.na(down_rv_usd)],
+  cluster = ~sec_id
+)
+summary(m2_cluster_event_covid)
+
+ 
+#Energy
+M_use[, event_period_energy := factor(
+  fcase(
+    period < as.Date("2016-01-01"), "Pre-Paris",
+    period >= as.Date("2021-10-01") & period <= as.Date("2022-10-01"), "Energy/War",
+    default = "Post-Paris"
+  ),
+  levels = c("Pre-Paris", "Post-Paris", "Energy/War")
+)]
+ 
+M_use[, event_period_energy := relevel(event_period_energy, ref = "Post-Paris")]
+ 
+m2_cluster_event_energy <- feols(
+  as.formula(paste("down_rv_usd ~ transition_risk*event_period_energy +", controls, fe)),
+  data    = M_use[!is.na(transition_risk) & !is.na(down_rv_usd)],
+  cluster = ~sec_id
+)
+summary(m2_cluster_event_covid)
+
+
+#Total volatilitet
+m2_cluster_paris_total <- feols(
+  as.formula(paste("rv_usd ~ transition_risk*event_period_Paris +", controls, fe)),
+  data    = M_use[!is.na(transition_risk) & !is.na(rv_usd)],
+  cluster = ~sec_id
+)
+
+linearHypothesis(m2_cluster_paris_total, 
+  "transition_riskTransitioning = transition_riskStranded")
+
+linearHypothesis(m2_cluster_paris_total, 
+  "transition_riskTransitioning = transition_riskBacksliding")
+
+linearHypothesis(m2_cluster_paris_total, 
+  "transition_riskStranded = transition_riskBacksliding")
+
+linearHypothesis(m2_cluster_paris_total, 
+  "transition_riskTransitioning + transition_riskTransitioning:event_period_ParisPre-Paris =
+   transition_riskStranded + transition_riskStranded:event_period_ParisPre-Paris")
+
+linearHypothesis(m2_cluster_paris_total, 
+  "transition_riskTransitioning + transition_riskTransitioning:event_period_ParisPre-Paris =
+   transition_riskBacksliding + transition_riskBacksliding:event_period_ParisPre-Paris")
+
+linearHypothesis(m2_cluster_paris_total, 
+  "transition_riskStranded + transition_riskStranded:event_period_ParisPre-Paris =
+   transition_riskBacksliding + transition_riskBacksliding:event_period_ParisPre-Paris")
+
+```
+
+
+#Blok 3
+```{r}
+# =============================================================================
+# MODEL 3
+# ============================================================================= 
+M_eu  <- M_use[region_name == "Europe"]
+M_us  <- M_use[region_name == "North America"]
+
+M_post  <- M_use[year >=2016]
+
+
+# Sæt Europe som reference
+M_post[, region_name := relevel(region_name, ref = "North America")]
+
+m3_post <- feols(
+  as.formula(paste("down_rv_usd ~ transition_risk *region_name +", controls, fe)),
+  data    = M_post[!is.na(transition_risk) & !is.na(down_rv_usd)],
+  cluster = ~sec_id
+)
+
+# =============================================================================
+# parvise sammenligninger
+# =============================================================================
+
+linearHypothesis(m3_post, "transition_riskStranded = transition_riskTransitioning")
+linearHypothesis(m3_post, "transition_riskStranded = transition_riskBacksliding")
+linearHypothesis(m3_post, "transition_riskTransitioning = transition_riskBacksliding")
+```
+
+
+#Blok 4
+```{r}
+library(data.table)
+library(fixest)
+
+# Sørg for data.table-format
+setDT(M_use)
+
+# Post-2016 sample
+M_target <- copy(M_use)[year >= 2016]
+
+# Korrekt konstruktion af signalvariable fra 0/1-indikatorer
+M_target[, `:=`(
+  only_target = as.integer(target_it == 1 & science_based_it == 0 & nz_evidence_it == 0),
+  sbt_not_nz  = as.integer(science_based_it == 1 & nz_evidence_it == 0),
+  nz          = as.integer(nz_evidence_it == 1)
+)]
+
+```
+
+
+```{r}
+
+# =============================================================================
+# MODEL 4
+# ============================================================================= 
+
+# Generel target-effekt
+m_4.1 <- feols(
+  as.formula(paste(
+    "down_rv_usd ~ target_it + transition_risk +", controls, fe
+  )),
+  data    = M_target[!is.na(transition_risk) & !is.na(target_it) & !is.na(down_rv_usd)],
+  cluster = ~sec_id
+)
+
+# Forpligtelsesgrad
+m_4.2 <- feols(
+  as.formula(paste(
+    "down_rv_usd ~ only_target + sbt_not_nz + nz + transition_risk +", controls, fe
+  )),
+  data    = M_target[!is.na(transition_risk) & !is.na(only_target) & !is.na(sbt_not_nz) & !is.na(nz) & !is.na(down_rv_usd)],
+  cluster = ~sec_id
+)
+
+# =============================================================================
+# Robusthedstjek
+# =============================================================================
+
+# Post-2019 sample
+M_target_nz <- copy(M_use)[year >= 2019]
+
+# Korrekt konstruktion af signalvariable fra 0/1-indikatorer
+M_target_nz[, `:=`(
+  only_target = as.integer(target_it == 1 & science_based_it == 0 & nz_evidence_it == 0),
+  sbt_not_nz  = as.integer(science_based_it == 1 & nz_evidence_it == 0),
+  nz          = as.integer(nz_evidence_it == 1)
+)]
+
+m_4.2.1 <- feols(
+  as.formula(paste(
+    "down_rv_usd ~ only_target + sbt_not_nz + nz + transition_risk +", controls, fe
+  )),
+  data    = M_target_nz[!is.na(transition_risk) & !is.na(only_target) & !is.na(sbt_not_nz) & !is.na(nz) & !is.na(down_rv_usd)],
+  cluster = ~sec_id
+)
+
+
+M_target_mktcap <- copy(M_target)
+
+M_target_mktcap[, ln_mktcap_c := ln_mktcap - mean(ln_mktcap, na.rm = TRUE)]
+
+controls_mktcap <- "beta + ln_mktcap_c + book_ratio + momentum_1y + ROA + gross_margins + ln_volume"
+
+
+m_4.2.2 <- feols(
+  as.formula(paste(
+    "down_rv_usd ~ only_target + sbt_not_nz + nz +
+    only_target:ln_mktcap_c + 
+    sbt_not_nz:ln_mktcap_c + 
+    nz:ln_mktcap_c +
+    transition_risk +", controls_mktcap, fe
+  )),
+  data    = M_target_mktcap[
+    !is.na(transition_risk) & 
+    !is.na(only_target) & 
+    !is.na(sbt_not_nz) & 
+    !is.na(nz) & 
+    !is.na(down_rv_usd)
+  ],
+  cluster = ~sec_id
+)
+
+```
+

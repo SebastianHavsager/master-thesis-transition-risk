@@ -1,0 +1,440 @@
+---
+title: "0601 - Return"
+output: html_document
+---
+
+
+```{r}
+library(knitr)
+library(tools)
+library(here)
+library(readr)
+library(dplyr)
+library(purrr)
+library(janitor)
+library(data.table)
+library(fixest)
+library(tidyr)
+library(stringr)
+library(lubridate)
+```
+
+```{r}
+path <- here("R_files", "0201")
+
+load_rds <- function(path, pattern) {
+  f <- list.files(path = path, pattern = pattern, full.names = TRUE)
+  if (length(f) == 0) stop("Ingen filer matcher pattern: ", pattern)
+  if (length(f) > 1) message("Flere filer matcher pattern. Bruger første:\n", paste(f, collapse = "\n"))
+  readRDS(f[1])
+}
+pattern_data <- "^0201 - cluster_target_carbon*\\.rds$"
+
+raw_data <- load_rds(path, pattern_data)
+
+cols_to_keep <- c(
+  "date", "sec_id",
+  "Marked Cap USD",
+  "BookRatio",
+  "Momentum 1Y",
+  "Gross margins",
+  "beta",
+  "ROA",
+  "ROE",
+  "volume",
+  "scope_1", "scope_2", "scope_3_reported", "scope_3_estimated",
+  "sector_2",
+  "region_name",
+  "tot_ret_lcl",
+  "tot_ret_usd",
+  "year",
+  "target_it",
+  "science_based_it",
+  "nz_evidence_it",
+  "offset_it",
+  "emission_growth",
+  "emission_cluster_lab_k2",
+  "emission_percentile",
+  "emission_cluster_lab_k3",
+  "transition_risk"
+)
+
+data <- raw_data[, ..cols_to_keep]
+```
+
+```{r}
+library(data.table)
+
+DT <- as.data.table(data)
+DT[, date := as.IDate(date)]
+setorder(DT, sec_id, date)
+
+required_cols <- c(
+  "date", "sec_id",
+  "tot_ret_usd", "tot_ret_lcl",
+  "scope_1", "scope_2",
+  "scope_3_reported", "scope_3_estimated",
+  "Marked Cap USD", "BookRatio", "Momentum 1Y", "beta"
+)
+
+missing_cols <- setdiff(required_cols, names(DT))
+if (length(missing_cols) > 0) {
+  stop("Mangler kolonner: ", paste(missing_cols, collapse = ", "))
+}
+
+# USD — Log
+DT[, tr_usd_clean := fifelse(
+  is.finite(tot_ret_usd) & tot_ret_usd > 0, tot_ret_usd, NA_real_
+)]
+DT[, ret_log_usd := log(tr_usd_clean) - log(shift(tr_usd_clean, 1L)),
+   by = sec_id]
+DT[, tr_usd_clean := NULL]
+
+DT[, tr_lcl_clean := fifelse(
+  is.finite(tot_ret_lcl) & tot_ret_lcl > 0, tot_ret_lcl, NA_real_
+)]
+DT[, ret_log_lcl := log(tr_lcl_clean) - log(shift(tr_lcl_clean, 1L)),
+   by = sec_id]
+DT[, tr_lcl_clean := NULL]
+
+# Data til måned
+DT[, ym := as.IDate(format(date, "%Y-%m-01"))]
+DT[, year := year(date)]
+
+# Sætter det månedlige afkast til data
+
+M <- DT[, {
+
+  r_usd <- ret_log_usd[is.finite(ret_log_usd)]
+  r_lcl <- ret_log_lcl[is.finite(ret_log_lcl)]
+
+  n_days <- sum(is.finite(ret_log_usd))
+
+  if (n_days >= 15) {
+
+    ret_usd <- sum(r_usd, na.rm = TRUE)
+    ret_lcl <- sum(r_lcl, na.rm = TRUE)
+
+    cum_ret_usd <- exp(ret_usd) - 1
+    cum_ret_lcl <- exp(ret_lcl) - 1
+
+  } else {
+    ret_usd     <- NA_real_
+    ret_lcl     <- NA_real_
+    cum_ret_usd <- NA_real_
+    cum_ret_lcl <- NA_real_
+  }
+
+  .(
+    ret_usd     = ret_usd,       
+    ret_lcl     = ret_lcl,       
+    cum_ret_usd = cum_ret_usd,   
+    cum_ret_lcl = cum_ret_lcl,
+
+    n_days             = n_days,
+    year               = last(year),
+    `Marked Cap USD`   = last(`Marked Cap USD`),
+    BookRatio          = last(BookRatio),
+    `Momentum 1Y`      = last(`Momentum 1Y`),
+    beta               = last(beta),
+    ROA                = last(ROA),
+    ROE                = last(ROE),
+    `Gross margins`    = last(`Gross margins`),
+    volume = median(volume),
+    scope_1            = last(scope_1),
+    scope_2            = last(scope_2),
+    scope_3_reported   = last(scope_3_reported),
+    scope_3_estimated  = last(scope_3_estimated),
+    region_name        = last(region_name),
+    sector_2           = last(sector_2),
+    target_it          = last(target_it),
+    science_based_it   = last(science_based_it),
+    nz_evidence_it     = last(nz_evidence_it),
+    emission_growth    = last(emission_growth),
+    offset_it          = last(offset_it),
+    emission_cluster_lab_k2 = last(emission_cluster_lab_k2),
+    emission_cluster_lab_k3 = last(emission_cluster_lab_k3),
+    emission_percentile     = last(emission_percentile),
+    transition_risk         = last(transition_risk)
+  )
+
+}, by = .(sec_id, ym)]
+
+setorder(M, sec_id, ym)
+
+M[, scope_3 := fifelse(!is.na(scope_3_reported), scope_3_reported, scope_3_estimated)]
+
+M[, `:=`(
+  ln_s1 = log1p(scope_1),
+  ln_s2 = log1p(scope_2),
+  ln_s3 = log1p(scope_3)
+)]
+
+M[, total_emissions := rowSums(.SD, na.rm = TRUE),
+  .SDcols = c("scope_1", "scope_2", "scope_3")]
+
+M[is.na(scope_1) & is.na(scope_2) & is.na(scope_3),
+  total_emissions := NA_real_]
+
+M[, ln_total_emissions := log1p(total_emissions)]
+
+# Start til 2008
+M_use <- M[ym >= as.IDate("2008-01-01")]
+
+# 2019 for scope 3 
+
+M_use_s3 <- M[
+  ym >= as.IDate("2019-01-01")
+]
+
+M_use_s3 <- M_use_s3[!is.na(ln_s3)]
+
+```
+
+```{r}
+# ---------- Variable til Factor  ------------------------------------------------
+
+M_use[, `:=`(
+  target_it        = as.integer(target_it),
+  science_based_it = as.integer(science_based_it),
+  nz_evidence_it   = as.integer(nz_evidence_it),
+  offset_it        = as.integer(offset_it)
+)]
+
+M_use[, region_name := factor(region_name,
+                               levels = c("North America", "Europe"))]
+
+M_use[, sector_2 := as.factor(sector_2)]
+
+
+M_use_s3[, `:=`(
+  target_it        = as.integer(target_it),
+  science_based_it = as.integer(science_based_it),
+  nz_evidence_it   = as.integer(nz_evidence_it),
+  offset_it        = as.integer(offset_it)
+)]
+
+M_use_s3[, region_name := factor(region_name,
+                               levels = c("North America", "Europe"))]
+
+M_use_s3[, sector_2 := as.factor(sector_2)]
+
+```
+
+```{r}
+
+setnames(M_use,
+         old = c("Marked Cap USD", "BookRatio", "Momentum 1Y", "Gross margins"),
+         new = c("mktcap", "book_ratio", "momentum_1y", "gross_margins"))
+
+# Log market cap 
+M_use[, ln_mktcap := log1p(mktcap)]
+M_use[, ln_volume := log1p(volume)]
+
+controls <- "beta + ln_mktcap + book_ratio + momentum_1y + ROA + gross_margins + ln_volume + emission_growth"
+
+# Fixed effects
+fe <- "| sec_id + ym"
+```
+
+#Blok 1
+```{r}
+
+
+# =============================================================================
+# MODEL 1
+# =============================================================================
+m1_continuous <- feols(
+  as.formula(paste("ret_usd ~ ln_s1 + ln_s2 +", controls, fe)),
+  data    = M_use[!is.na(ln_s1) & !is.na(ln_s2) & !is.na(ret_usd)],
+  cluster = ~sec_id
+)
+
+# =============================================================================
+# MODEL 2
+# =============================================================================
+setnames(M_use_s3,
+         old = c("Marked Cap USD", "BookRatio", "Momentum 1Y", "Gross margins"),
+         new = c("mktcap", "book_ratio", "momentum_1y", "gross_margins"))
+
+M_use_s3[, ln_mktcap := log1p(mktcap)]
+M_use_s3[, ln_volume := log1p(volume)]
+
+m2_scope3 <- feols(
+  as.formula(paste("ret_usd ~ ln_s1 + ln_s2 + ln_s3 +", controls, fe)),
+  data    = M_use_s3[
+    !is.na(ln_s1) & !is.na(ln_s2) & !is.na(ln_s3) & !is.na(ret_usd)
+  ],
+  cluster = ~sec_id
+)
+
+m2_scope12_2019 <- feols(
+  as.formula(paste("ret_usd ~ ln_s1 + ln_s2 +", controls, fe)),
+  data    = M_use_s3[
+    !is.na(ln_s1) & !is.na(ln_s2) & !is.na(ret_usd)
+  ],
+  cluster = ~sec_id
+)
+
+```
+
+#Blok 2
+```{r}
+# =============================================================================
+# MODEL 3
+# =============================================================================
+M_use_Paris <- M_use[, event_period_Paris := factor(
+  fcase(
+    year < 2016, "Pre-Paris",
+    year >= 2016, "Post-Paris"
+  ),
+  levels = c("Pre-Paris", "Post-Paris")
+)]
+M_use_Paris[, event_period_Paris := relevel(event_period_Paris, ref = "Post-Paris")]
+
+
+m3_ret_event_Paris <- feols(
+  as.formula(paste("ret_usd ~ (ln_s1 + ln_s2)*event_period_Paris +", controls, fe)),
+  data    = M_use_Paris[
+    !is.na(ln_s1) & !is.na(ln_s2) & !is.na(ret_usd)
+  ],
+  cluster = ~sec_id
+)
+# =============================================================================
+# Robusthedstjek
+# =============================================================================
+
+# COVID
+M_use_Covid <- M_use[, event_period_COVID := factor(
+  fcase(
+    year < 2016,                "Pre-Paris",
+    year >= 2016 & year < 2020, "Post-Paris",
+    year >= 2020 & year < 2022, "COVID",
+    default = "Post-Paris"
+  ),
+  levels = c("Pre-Paris", "Post-Paris", "COVID")
+)]
+
+M_use_Covid[, event_period_COVID := relevel(event_period_COVID, ref = "Post-Paris")]
+
+m3_ret_event_covid <- feols(
+  as.formula(paste("ret_usd ~ (ln_s1 + ln_s2)*event_period_COVID +", controls, fe)),
+  data    = M_use_Covid[
+    !is.na(ln_s1) & !is.na(ln_s2)  & !is.na(ret_usd)
+  ],
+  cluster = ~sec_id
+)
+
+#Energy
+M_use_Energy <- M_use[, event_period_energy := factor(
+  fcase(
+    ym < as.Date("2016-01-01"), "Pre-Paris",
+    ym >= as.Date("2021-10-01") & ym <= as.Date("2022-10-01"), "Energy/War",
+    default = "Post-Paris"
+  ),
+  levels = c("Pre-Paris", "Post-Paris", "Energy/War")
+)]
+
+M_use_Energy[, event_period_energy := relevel(event_period_energy, ref = "Post-Paris")]
+
+m3_ret_event_energy <- feols(
+  as.formula(paste("ret_usd ~ (ln_s1 + ln_s2)*event_period_energy +", controls, fe)),
+  data    = M_use_Energy[
+    !is.na(ln_s1) & !is.na(ln_s2)  & !is.na(ret_usd)
+  ],
+  cluster = ~sec_id
+)
+
+
+```
+
+
+#Blok 3
+```{r}
+
+M_eu  <- M_use[region_name == "Europe"]
+M_us  <- M_use[region_name == "North America"]
+
+M_use_eu_2016_2024 <- M_eu[ym >= as.IDate("2016-01-01")]
+
+M_use_us_2016_2024 <- M_us[ym >= as.IDate("2016-01-01")]
+
+controls <- "beta + ln_mktcap + book_ratio + momentum_1y + ROA + gross_margins + ln_volume + emission_growth"
+fe       <- "| sec_id + ym"
+
+# =============================================================================
+# MODEL 4
+# =============================================================================
+m4_eu <- feols(
+  as.formula(paste(
+    "ret_usd ~ (ln_s1 + ln_s2) +", controls, fe
+  )),
+  data    = M_use_eu_2016_2024[!is.na(ln_s1) & !is.na(ln_s2) & !is.na(ret_usd)],
+  cluster = ~sec_id
+)
+m4_us <- feols(
+  as.formula(paste(
+    "ret_usd ~ (ln_s1 + ln_s2) +", controls, fe
+  )),
+  data    = M_use_us_2016_2024[!is.na(ln_s1) & !is.na(ln_s2) & !is.na(ret_usd)],
+  cluster = ~sec_id
+)
+
+M_use_2016_2024 <- M_use[ym >= as.IDate("2016-01-01")]
+
+m4_useu_2016_2024 <- feols(
+  as.formula(paste(
+    "ret_usd ~ (ln_s1 + ln_s2)  * region_name +", controls, fe
+  )),
+  data    = M_use_2016_2024[!is.na(ln_s1) & !is.na(ln_s2)  & !is.na(ret_usd)],
+  cluster = ~sec_id
+)
+
+# =============================================================================
+# Robusthedstjek
+# =============================================================================
+
+m4_s3 <- feols(
+  as.formula(paste(
+    "ret_usd ~ (ln_s1 + ln_s2 + ln_s3) * region_name  +", controls, fe
+  )),
+  data    = M_use_s3[!is.na(ln_s1) & !is.na(ln_s2) & !is.na(ln_s3)& !is.na(ret_usd)],
+  cluster = ~sec_id
+)
+
+high_emit_codes <- c("1010", "5510", "1510", "2030", "3010")
+
+M_use[, high_emit := fifelse(sector_2 %in% high_emit_codes, 1L, 0L)]
+M_use[, high_emit := factor(high_emit, levels = c(0,1), 
+                            labels = c("Low", "High"))]
+
+M_eu <- M_use[region_name == "Europe" & year >= 2016]
+M_us <- M_use[region_name == "North America" & year >= 2016]
+
+m4_eu_sector <- feols(
+  as.formula(paste(
+    "ret_usd ~ (ln_s1 + ln_s2) +", controls, fe
+  )),
+  data    = M_eu[!is.na(ln_s1) & !is.na(ln_s2) & !is.na(ret_usd)],
+  cluster = ~sec_id
+)
+
+m4_us_sector <- feols(
+  as.formula(paste(
+    "ret_usd ~ (ln_s1 + ln_s2) +", controls, fe
+  )),
+  data    = M_us[!is.na(ln_s1) & !is.na(ln_s2) & !is.na(ret_usd)],
+  cluster = ~sec_id
+)
+
+
+m4_eu_lcl <- feols(
+  as.formula(paste(
+    "ret_lcl ~ (ln_s1 + ln_s2) +", controls, fe
+  )),
+  data    = M_use_eu_2016_2024[!is.na(ln_s1) & !is.na(ln_s2) & !is.na(ret_lcl)],
+  cluster = ~sec_id
+)
+
+
+```
